@@ -80,54 +80,6 @@ class DICOMLoaderWorker(QObject):
             self.finished.emit(False, error_msg)
 
 
-class VisualizationWorker(QObject):
-    """可视化初始化工作线程"""
-    
-    # 信号定义
-    finished = Signal(bool, str)  # (成功, 消息)
-    progress = Signal(int, str)   # (进度, 消息)
-    
-    def __init__(self, visualizer: VolumeVisualizer, mode: str, 
-                 vtk_widget: QVTKRenderWindowInteractor, isovalue: float = 100.0):
-        """
-        初始化可视化工作线程
-        
-        参数:
-            visualizer: 可视化器
-            mode: 可视化模式 (volume, isosurface, multiplanar)
-            vtk_widget: VTK交互组件
-            isovalue: 等值面值
-        """
-        super().__init__()
-        self.visualizer = visualizer
-        self.mode = mode
-        self.vtk_widget = vtk_widget
-        self.isovalue = isovalue
-    
-    def run(self):
-        """执行可视化初始化"""
-        try:
-            self.progress.emit(10, "正在初始化可视化...")
-            print(f"开始初始化可视化，模式: {self.mode}")
-            
-            # 注意：VTK的初始化需要在主线程中进行
-            # 这里我们只发出信号，实际的初始化在主线程中执行
-            self.progress.emit(50, "正在准备渲染数据...")
-            
-            # 由于VTK与Qt的集成需要在主线程中进行
-            # 我们这里只准备数据，实际的渲染初始化在主线程中完成
-            self.progress.emit(100, "可视化准备完成")
-            
-            self.finished.emit(True, f"可视化模式: {self.mode}")
-            
-        except Exception as e:
-            import traceback
-            error_msg = f"初始化可视化时出错: {str(e)}"
-            print(error_msg)
-            traceback.print_exc()
-            self.finished.emit(False, error_msg)
-
-
 class DICOMViewer(QMainWindow):
     """DICOM医学影像3D查看器主窗口"""
 
@@ -143,8 +95,6 @@ class DICOMViewer(QMainWindow):
         # 线程相关
         self.loader_thread = None
         self.loader_worker = None
-        self.vis_thread = None
-        self.vis_worker = None
 
         # 设置窗口属性
         self.setWindowTitle("DICOM医学影像3D查看器")
@@ -155,9 +105,25 @@ class DICOMViewer(QMainWindow):
         self.create_tool_bar()
         self.create_central_widget()
         self.create_status_bar()
+        
+        # 初始化VTK组件
+        self.init_vtk_components()
 
         # 初始化状态
         self.update_ui_state()
+        
+        print("主窗口初始化完成")
+
+    def init_vtk_components(self):
+        """初始化VTK组件"""
+        if not VTK_AVAILABLE:
+            print("VTK不可用，跳过VTK组件初始化")
+            return
+            
+        if self.vtk_widget is not None:
+            print("设置VTK组件到可视化器...")
+            self.visualizer.set_vtk_widget(self.vtk_widget)
+            print("VTK组件初始化完成")
 
     def create_menu_bar(self):
         """创建菜单栏"""
@@ -374,8 +340,10 @@ class DICOMViewer(QMainWindow):
         # 检查VTK是否可用
         if VTK_AVAILABLE:
             # 创建VTK渲染窗口交互器
+            print("创建VTK组件...")
             self.vtk_widget = QVTKRenderWindowInteractor(panel)
             layout.addWidget(self.vtk_widget)
+            print("VTK组件创建完成")
         else:
             # 显示VTK不可用的提示
             error_label = QLabel("错误: VTK库未安装，无法进行3D可视化。\n\n请安装VTK库:\npip install vtk")
@@ -577,6 +545,8 @@ class DICOMViewer(QMainWindow):
 
     def on_dicom_loaded(self):
         """DICOM数据加载完成后的处理"""
+        print("DICOM数据加载完成，开始可视化...")
+        
         # 更新UI状态
         self.update_ui_state()
 
@@ -589,7 +559,7 @@ class DICOMViewer(QMainWindow):
         # 设置可视化器数据
         self.visualizer.set_dicom_data(self.dicom_parser)
 
-        # 初始化可视化（在主线程中执行）
+        # 初始化可视化
         self.init_visualization()
 
     def update_dicom_info(self):
@@ -645,26 +615,26 @@ class DICOMViewer(QMainWindow):
             self.progress_bar.setValue(0)
             self.status_bar.showMessage("正在初始化可视化...")
             
-            # 在主线程中执行可视化初始化
-            # 因为VTK与Qt的集成需要在主线程中进行
+            # 确保VTK组件已初始化
+            if not self.visualizer._initialized:
+                print("VTK组件未完全初始化，重新设置...")
+                self.visualizer.set_vtk_widget(self.vtk_widget)
             
+            # 执行可视化初始化
             if self.current_visualization_mode == "volume":
-                self.visualizer.setup_volume_rendering(self.vtk_widget)
+                print("设置体素渲染...")
+                self.visualizer.setup_volume_rendering()
             elif self.current_visualization_mode == "isosurface":
-                self.visualizer.setup_isosurface(
-                    self.vtk_widget,
-                    self.isovalue_slider.value()
-                )
+                print("设置等值面渲染...")
+                self.visualizer.setup_isosurface(self.isovalue_slider.value())
             elif self.current_visualization_mode == "multiplanar":
-                self.visualizer.setup_multiplanar(self.vtk_widget)
-            
-            # 渲染
-            self.visualizer.render()
+                print("设置多平面重建...")
+                self.visualizer.setup_multiplanar()
             
             # 完成
             self.progress_bar.setValue(100)
             self.status_bar.showMessage("可视化初始化完成")
-            print("可视化初始化完成")
+            print("可视化初始化完成!")
             
         except Exception as e:
             import traceback
@@ -766,10 +736,6 @@ class DICOMViewer(QMainWindow):
         if self.loader_thread is not None and self.loader_thread.isRunning():
             self.loader_thread.quit()
             self.loader_thread.wait()
-            
-        if self.vis_thread is not None and self.vis_thread.isRunning():
-            self.vis_thread.quit()
-            self.vis_thread.wait()
         
         # 关闭VTK窗口
         if self.vtk_widget is not None:
