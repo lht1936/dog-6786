@@ -5,6 +5,7 @@ from dicom_parser import DICOMParser
 try:
     import vtk
     from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+    from vtk.util import numpy_support
     VTK_AVAILABLE = True
 except ImportError:
     VTK_AVAILABLE = False
@@ -47,7 +48,7 @@ class VolumeVisualizer:
 
     def _create_volume_data(self) -> Optional[vtk.vtkImageData]:
         """
-        从DICOM数据创建VTK图像数据
+        从DICOM数据创建VTK图像数据（优化版本）
 
         返回:
             VTK图像数据对象
@@ -55,56 +56,90 @@ class VolumeVisualizer:
         if self.dicom_parser is None or self.dicom_parser.image_array is None:
             return None
 
-        image_data = vtk.vtkImageData()
-
-        # 设置维度
-        image_data.SetDimensions(
-            self.dicom_parser.columns,
-            self.dicom_parser.rows,
-            self.dicom_parser.slices
-        )
-
-        # 设置空间信息
-        pixel_spacing = self.dicom_parser.pixel_spacing
-        if pixel_spacing is not None and len(pixel_spacing) >= 2:
-            image_data.SetSpacing(
-                float(pixel_spacing[0]),
-                float(pixel_spacing[1]),
-                float(self.dicom_parser.slice_thickness)
+        try:
+            # 获取numpy数组
+            image_array = self.dicom_parser.image_array
+            
+            # VTK需要的维度顺序是 (x, y, z)，但DICOM通常是 (z, y, x)
+            # 我们需要调整数组的顺序
+            # 原始数组形状: (slices, rows, columns) = (z, y, x)
+            # VTK期望: (x, y, z) = (columns, rows, slices)
+            
+            # 转置数组以匹配VTK的维度顺序
+            # 从 (z, y, x) 转置为 (x, y, z)
+            if image_array.ndim == 3:
+                # 对于3D数组，转置维度
+                # 原始: axis 0=z, 1=y, 2=x
+                # 目标: axis 0=x, 1=y, 2=z
+                image_array = np.transpose(image_array, (2, 1, 0))
+            elif image_array.ndim == 2:
+                # 对于2D数组，添加一个z维度
+                # 原始: (y, x)
+                # 目标: (x, y, 1)
+                image_array = np.expand_dims(image_array, axis=0)  # (1, y, x)
+                image_array = np.transpose(image_array, (2, 1, 0))  # (x, y, 1)
+            
+            # 确保数组是连续的内存块
+            image_array = np.ascontiguousarray(image_array.astype(np.float32))
+            
+            # 创建VTK图像数据
+            image_data = vtk.vtkImageData()
+            
+            # 设置维度
+            if image_array.ndim == 3:
+                dims = image_array.shape
+            else:
+                # 对于2D数据，添加一个维度
+                dims = (image_array.shape[0], image_array.shape[1], 1)
+            
+            image_data.SetDimensions(dims)
+            
+            # 设置空间信息
+            pixel_spacing = self.dicom_parser.pixel_spacing
+            if pixel_spacing is not None and len(pixel_spacing) >= 2:
+                spacing = (
+                    float(pixel_spacing[0]),
+                    float(pixel_spacing[1]),
+                    float(self.dicom_parser.slice_thickness)
+                )
+            else:
+                spacing = (1.0, 1.0, float(self.dicom_parser.slice_thickness))
+            
+            image_data.SetSpacing(spacing)
+            
+            # 设置原点
+            image_position = self.dicom_parser.image_position
+            if image_position is not None and len(image_position) >= 3:
+                origin = (
+                    float(image_position[0]),
+                    float(image_position[1]),
+                    float(image_position[2])
+                )
+            else:
+                origin = (0.0, 0.0, 0.0)
+            
+            image_data.SetOrigin(origin)
+            
+            # 使用vtk.util.numpy_support将numpy数组转换为VTK数组
+            # 这是最高效的方式，避免了三重循环
+            vtk_data_array = numpy_support.numpy_to_vtk(
+                image_array.ravel(),
+                deep=True,
+                array_type=vtk.VTK_FLOAT
             )
-        else:
-            image_data.SetSpacing(1.0, 1.0, float(self.dicom_parser.slice_thickness))
-
-        # 设置原点
-        image_position = self.dicom_parser.image_position
-        if image_position is not None and len(image_position) >= 3:
-            image_data.SetOrigin(
-                float(image_position[0]),
-                float(image_position[1]),
-                float(image_position[2])
-            )
-        else:
-            image_data.SetOrigin(0.0, 0.0, 0.0)
-
-        # 分配标量数据
-        image_data.AllocateScalars(vtk.VTK_FLOAT, 1)
-
-        # 获取图像数据的最小最大值用于归一化
-        min_val, max_val = self.dicom_parser.get_min_max()
-        data_range = max_val - min_val if max_val > min_val else 1.0
-
-        # 填充数据
-        for z in range(self.dicom_parser.slices):
-            slice_data = self.dicom_parser.get_slice(z)
-            if slice_data is None:
-                continue
-
-            for y in range(self.dicom_parser.rows):
-                for x in range(self.dicom_parser.columns):
-                    value = float(slice_data[y, x])
-                    image_data.SetScalarComponentFromFloat(x, y, z, 0, value)
-
-        return image_data
+            
+            # 设置标量数据
+            image_data.GetPointData().SetScalars(vtk_data_array)
+            
+            print(f"成功创建VTK图像数据，维度: {dims}, 间距: {spacing}, 原点: {origin}")
+            
+            return image_data
+            
+        except Exception as e:
+            print(f"创建VTK图像数据时出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
 
     def setup_volume_rendering(self, render_window_interactor: QVTKRenderWindowInteractor):
         """
@@ -122,13 +157,20 @@ class VolumeVisualizer:
             return
 
         # 创建VTK图像数据
+        print("正在创建VTK图像数据...")
         self.volume = self._create_volume_data()
         if self.volume is None:
             print("错误: 无法创建VTK图像数据")
             return
 
+        print("VTK图像数据创建成功，正在设置渲染...")
+
         # 设置渲染器
         self.render_window = render_window_interactor.GetRenderWindow()
+        
+        # 清除之前的渲染器
+        self.render_window.GetRenderers().RemoveAllItems()
+        
         self.renderer = vtk.vtkRenderer()
         self.render_window.AddRenderer(self.renderer)
         self.interactor = render_window_interactor
@@ -147,9 +189,10 @@ class VolumeVisualizer:
 
         # 获取数据范围
         min_val, max_val = self.dicom_parser.get_min_max()
+        print(f"数据范围: {min_val} 到 {max_val}")
 
         # 设置CT窗口窗宽窗位相关的颜色映射
-        # 这里使用简单的灰度映射
+        # 使用灰度映射
         color_transfer_function.AddRGBPoint(min_val, 0.0, 0.0, 0.0)
         color_transfer_function.AddRGBPoint(max_val, 1.0, 1.0, 1.0)
 
@@ -173,14 +216,21 @@ class VolumeVisualizer:
         self.renderer.SetBackground(0.1, 0.1, 0.1)
 
         # 重置相机
+        print("正在重置相机...")
         self.renderer.ResetCamera()
 
         # 初始化交互器
+        print("正在初始化交互器...")
         self.interactor.Initialize()
 
         # 设置交互风格
         style = vtk.vtkInteractorStyleTrackballCamera()
         self.interactor.SetInteractorStyle(style)
+
+        # 渲染
+        print("正在渲染...")
+        self.render_window.Render()
+        print("体素渲染设置完成！")
 
     def setup_isosurface(self, render_window_interactor: QVTKRenderWindowInteractor, isovalue: float = 100.0):
         """
@@ -199,6 +249,7 @@ class VolumeVisualizer:
             return
 
         # 创建VTK图像数据
+        print("正在创建VTK图像数据...")
         self.volume = self._create_volume_data()
         if self.volume is None:
             print("错误: 无法创建VTK图像数据")
@@ -208,11 +259,16 @@ class VolumeVisualizer:
 
         # 设置渲染器
         self.render_window = render_window_interactor.GetRenderWindow()
+        
+        # 清除之前的渲染器
+        self.render_window.GetRenderers().RemoveAllItems()
+        
         self.renderer = vtk.vtkRenderer()
         self.render_window.AddRenderer(self.renderer)
         self.interactor = render_window_interactor
 
         # 创建等值面提取器
+        print(f"正在创建等值面，等值面值: {isovalue}...")
         contour = vtk.vtkContourFilter()
         contour.SetInputData(self.volume)
         contour.SetValue(0, isovalue)
@@ -237,14 +293,21 @@ class VolumeVisualizer:
         self.renderer.SetBackground(0.1, 0.1, 0.1)
 
         # 重置相机
+        print("正在重置相机...")
         self.renderer.ResetCamera()
 
         # 初始化交互器
+        print("正在初始化交互器...")
         self.interactor.Initialize()
 
         # 设置交互风格
         style = vtk.vtkInteractorStyleTrackballCamera()
         self.interactor.SetInteractorStyle(style)
+
+        # 渲染
+        print("正在渲染...")
+        self.render_window.Render()
+        print("等值面渲染设置完成！")
 
     def update_isosurface(self, isovalue: float):
         """
@@ -257,6 +320,7 @@ class VolumeVisualizer:
             return
 
         self.isovalue = isovalue
+        print(f"更新等值面值为: {isovalue}")
 
         # 重新创建等值面
         contour = vtk.vtkContourFilter()
@@ -284,6 +348,7 @@ class VolumeVisualizer:
             return
 
         # 创建VTK图像数据
+        print("正在创建VTK图像数据...")
         self.volume = self._create_volume_data()
         if self.volume is None:
             print("错误: 无法创建VTK图像数据")
@@ -291,6 +356,10 @@ class VolumeVisualizer:
 
         # 设置渲染器
         self.render_window = render_window_interactor.GetRenderWindow()
+        
+        # 清除之前的渲染器
+        self.render_window.GetRenderers().RemoveAllItems()
+        
         self.renderer = vtk.vtkRenderer()
         self.render_window.AddRenderer(self.renderer)
         self.interactor = render_window_interactor
@@ -300,12 +369,12 @@ class VolumeVisualizer:
         x_min, x_max = extent[0], extent[1]
         y_min, y_max = extent[2], extent[3]
         z_min, z_max = extent[4], extent[5]
-
-        # 创建图像属性（用于窗宽窗位）
-        min_val, max_val = self.dicom_parser.get_min_max()
+        
+        print(f"数据范围: x=[{x_min}, {x_max}], y=[{y_min}, {y_max}], z=[{z_min}, {z_max}]")
 
         # 轴状面（Axial）- Z平面
         axial_slice = int(z_min + (z_max - z_min) * self.slice_positions[2])
+        print(f"创建轴状面，切片索引: {axial_slice}")
         axial_plane = vtk.vtkImagePlaneWidget()
         axial_plane.SetInteractor(self.interactor)
         axial_plane.SetInputData(self.volume)
@@ -316,6 +385,7 @@ class VolumeVisualizer:
 
         # 矢状面（Sagittal）- X平面
         sagittal_slice = int(x_min + (x_max - x_min) * self.slice_positions[0])
+        print(f"创建矢状面，切片索引: {sagittal_slice}")
         sagittal_plane = vtk.vtkImagePlaneWidget()
         sagittal_plane.SetInteractor(self.interactor)
         sagittal_plane.SetInputData(self.volume)
@@ -326,6 +396,7 @@ class VolumeVisualizer:
 
         # 冠状面（Coronal）- Y平面
         coronal_slice = int(y_min + (y_max - y_min) * self.slice_positions[1])
+        print(f"创建冠状面，切片索引: {coronal_slice}")
         coronal_plane = vtk.vtkImagePlaneWidget()
         coronal_plane.SetInteractor(self.interactor)
         coronal_plane.SetInputData(self.volume)
@@ -343,14 +414,21 @@ class VolumeVisualizer:
         self.renderer.SetBackground(0.1, 0.1, 0.1)
 
         # 重置相机
+        print("正在重置相机...")
         self.renderer.ResetCamera()
 
         # 初始化交互器
+        print("正在初始化交互器...")
         self.interactor.Initialize()
 
         # 设置交互风格
         style = vtk.vtkInteractorStyleTrackballCamera()
         self.interactor.SetInteractorStyle(style)
+
+        # 渲染
+        print("正在渲染...")
+        self.render_window.Render()
+        print("多平面重建设置完成！")
 
     def update_window_level(self, window_level: float, window_center: float):
         """
@@ -365,6 +443,7 @@ class VolumeVisualizer:
 
         self.window_level = window_level
         self.window_center = window_center
+        print(f"更新窗宽窗位: 窗宽={window_level}, 窗位={window_center}")
 
         if self.render_window is not None:
             self.render_window.Render()
