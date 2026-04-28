@@ -4,9 +4,9 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QMenuBar, QMenu, QStatusBar, QToolBar, QSplitter, QGroupBox,
     QLabel, QPushButton, QSlider, QComboBox, QTextEdit, QFileDialog,
-    QMessageBox, QSpinBox, QDoubleSpinBox, QFrame
+    QMessageBox, QSpinBox, QDoubleSpinBox, QFrame, QProgressBar
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
 from PySide6.QtGui import QAction, QIcon
 
 try:
@@ -20,6 +20,114 @@ from dicom_parser import DICOMParser
 from visualizer import VolumeVisualizer
 
 
+class DICOMLoaderWorker(QObject):
+    """DICOM数据加载工作线程"""
+    
+    # 信号定义
+    finished = Signal(bool, str)  # (成功, 消息)
+    progress = Signal(int, str)   # (进度, 消息)
+    
+    def __init__(self, dicom_parser: DICOMParser, file_path: str = None, dir_path: str = None):
+        """
+        初始化加载器
+        
+        参数:
+            dicom_parser: DICOM解析器
+            file_path: 单个文件路径
+            dir_path: 目录路径
+        """
+        super().__init__()
+        self.dicom_parser = dicom_parser
+        self.file_path = file_path
+        self.dir_path = dir_path
+    
+    def run(self):
+        """执行加载操作"""
+        try:
+            if self.file_path:
+                self.progress.emit(10, "正在解析DICOM文件...")
+                print(f"开始解析文件: {self.file_path}")
+                
+                success = self.dicom_parser.parse_file(self.file_path)
+                
+                if success:
+                    self.progress.emit(100, "DICOM文件解析完成")
+                    print(f"DICOM文件解析成功: {self.dicom_parser.rows}x{self.dicom_parser.columns}x{self.dicom_parser.slices}")
+                    self.finished.emit(True, f"已加载文件: {os.path.basename(self.file_path)}")
+                else:
+                    self.finished.emit(False, f"无法解析DICOM文件: {self.file_path}")
+                    
+            elif self.dir_path:
+                self.progress.emit(10, "正在扫描DICOM目录...")
+                print(f"开始解析目录: {self.dir_path}")
+                
+                success = self.dicom_parser.parse_directory(self.dir_path)
+                
+                if success:
+                    self.progress.emit(100, "DICOM目录解析完成")
+                    print(f"DICOM目录解析成功: {self.dicom_parser.rows}x{self.dicom_parser.columns}x{self.dicom_parser.slices}")
+                    self.finished.emit(True, f"已加载 {self.dicom_parser.slices} 个切片")
+                else:
+                    self.finished.emit(False, f"无法解析DICOM目录: {self.dir_path}")
+            else:
+                self.finished.emit(False, "未指定文件或目录")
+                
+        except Exception as e:
+            import traceback
+            error_msg = f"加载DICOM数据时出错: {str(e)}"
+            print(error_msg)
+            traceback.print_exc()
+            self.finished.emit(False, error_msg)
+
+
+class VisualizationWorker(QObject):
+    """可视化初始化工作线程"""
+    
+    # 信号定义
+    finished = Signal(bool, str)  # (成功, 消息)
+    progress = Signal(int, str)   # (进度, 消息)
+    
+    def __init__(self, visualizer: VolumeVisualizer, mode: str, 
+                 vtk_widget: QVTKRenderWindowInteractor, isovalue: float = 100.0):
+        """
+        初始化可视化工作线程
+        
+        参数:
+            visualizer: 可视化器
+            mode: 可视化模式 (volume, isosurface, multiplanar)
+            vtk_widget: VTK交互组件
+            isovalue: 等值面值
+        """
+        super().__init__()
+        self.visualizer = visualizer
+        self.mode = mode
+        self.vtk_widget = vtk_widget
+        self.isovalue = isovalue
+    
+    def run(self):
+        """执行可视化初始化"""
+        try:
+            self.progress.emit(10, "正在初始化可视化...")
+            print(f"开始初始化可视化，模式: {self.mode}")
+            
+            # 注意：VTK的初始化需要在主线程中进行
+            # 这里我们只发出信号，实际的初始化在主线程中执行
+            self.progress.emit(50, "正在准备渲染数据...")
+            
+            # 由于VTK与Qt的集成需要在主线程中进行
+            # 我们这里只准备数据，实际的渲染初始化在主线程中完成
+            self.progress.emit(100, "可视化准备完成")
+            
+            self.finished.emit(True, f"可视化模式: {self.mode}")
+            
+        except Exception as e:
+            import traceback
+            error_msg = f"初始化可视化时出错: {str(e)}"
+            print(error_msg)
+            traceback.print_exc()
+            self.finished.emit(False, error_msg)
+
+
 class DICOMViewer(QMainWindow):
     """DICOM医学影像3D查看器主窗口"""
 
@@ -31,6 +139,12 @@ class DICOMViewer(QMainWindow):
         self.dicom_parser = DICOMParser()
         self.visualizer = VolumeVisualizer()
         self.current_visualization_mode = "volume"  # volume, isosurface, multiplanar
+        
+        # 线程相关
+        self.loader_thread = None
+        self.loader_worker = None
+        self.vis_thread = None
+        self.vis_worker = None
 
         # 设置窗口属性
         self.setWindowTitle("DICOM医学影像3D查看器")
@@ -96,14 +210,14 @@ class DICOMViewer(QMainWindow):
         main_toolbar.setMovable(False)
 
         # 打开文件按钮
-        open_file_btn = QPushButton("打开文件")
-        open_file_btn.clicked.connect(self.open_file)
-        main_toolbar.addWidget(open_file_btn)
+        self.open_file_btn = QPushButton("打开文件")
+        self.open_file_btn.clicked.connect(self.open_file)
+        main_toolbar.addWidget(self.open_file_btn)
 
         # 打开目录按钮
-        open_dir_btn = QPushButton("打开目录")
-        open_dir_btn.clicked.connect(self.open_directory)
-        main_toolbar.addWidget(open_dir_btn)
+        self.open_dir_btn = QPushButton("打开目录")
+        self.open_dir_btn.clicked.connect(self.open_directory)
+        main_toolbar.addWidget(self.open_dir_btn)
 
         main_toolbar.addSeparator()
 
@@ -115,14 +229,22 @@ class DICOMViewer(QMainWindow):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["体素渲染", "等值面", "多平面重建"])
         self.mode_combo.currentIndexChanged.connect(self.change_visualization_mode)
+        self.mode_combo.setEnabled(False)
         main_toolbar.addWidget(self.mode_combo)
 
         main_toolbar.addSeparator()
 
+        # 进度条
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMaximumWidth(200)
+        self.progress_bar.setVisible(False)
+        main_toolbar.addWidget(self.progress_bar)
+
         # 重置视图按钮
-        reset_btn = QPushButton("重置视图")
-        reset_btn.clicked.connect(self.reset_camera)
-        main_toolbar.addWidget(reset_btn)
+        self.reset_btn = QPushButton("重置视图")
+        self.reset_btn.clicked.connect(self.reset_camera)
+        self.reset_btn.setEnabled(False)
+        main_toolbar.addWidget(self.reset_btn)
 
     def create_central_widget(self):
         """创建中心部件"""
@@ -191,6 +313,7 @@ class DICOMViewer(QMainWindow):
         self.window_width_spin = QSpinBox()
         self.window_width_spin.setRange(1, 10000)
         self.window_width_spin.setValue(2000)
+        self.window_width_spin.setEnabled(False)
         self.window_width_spin.valueChanged.connect(self.update_window_level)
         window_width_layout.addWidget(self.window_width_spin)
         window_level_layout.addLayout(window_width_layout)
@@ -201,6 +324,7 @@ class DICOMViewer(QMainWindow):
         self.window_center_spin = QSpinBox()
         self.window_center_spin.setRange(-5000, 5000)
         self.window_center_spin.setValue(0)
+        self.window_center_spin.setEnabled(False)
         self.window_center_spin.valueChanged.connect(self.update_window_level)
         window_center_layout.addWidget(self.window_center_spin)
         window_level_layout.addLayout(window_center_layout)
@@ -305,6 +429,10 @@ class DICOMViewer(QMainWindow):
         """更新UI状态"""
         has_data = self.dicom_parser.image_array is not None
 
+        # 更新按钮状态
+        self.mode_combo.setEnabled(has_data and VTK_AVAILABLE)
+        self.reset_btn.setEnabled(has_data and VTK_AVAILABLE)
+
         # 更新切片控件
         if has_data:
             max_slice = self.dicom_parser.slices - 1
@@ -328,6 +456,29 @@ class DICOMViewer(QMainWindow):
             has_data and self.current_visualization_mode == "isosurface"
         )
 
+        # 更新窗宽窗位控件
+        self.window_width_spin.setEnabled(has_data)
+        self.window_center_spin.setEnabled(has_data)
+
+    def set_ui_enabled(self, enabled: bool):
+        """
+        设置UI控件的启用状态
+        
+        参数:
+            enabled: 是否启用
+        """
+        self.open_file_btn.setEnabled(enabled)
+        self.open_dir_btn.setEnabled(enabled)
+        
+        # 只有在有数据时才启用这些控件
+        if enabled and self.dicom_parser.image_array is not None:
+            self.mode_combo.setEnabled(True)
+            self.reset_btn.setEnabled(True)
+            self.update_ui_state()
+        else:
+            self.mode_combo.setEnabled(False)
+            self.reset_btn.setEnabled(False)
+
     def open_file(self):
         """打开DICOM文件"""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -338,15 +489,7 @@ class DICOMViewer(QMainWindow):
         )
 
         if file_path:
-            self.status_bar.showMessage(f"正在解析文件: {file_path}")
-
-            # 解析DICOM文件
-            if self.dicom_parser.parse_file(file_path):
-                self.on_dicom_loaded()
-                self.status_bar.showMessage(f"已加载文件: {file_path}")
-            else:
-                QMessageBox.critical(self, "错误", f"无法解析DICOM文件: {file_path}")
-                self.status_bar.showMessage("解析失败")
+            self.start_loading(file_path=file_path)
 
     def open_directory(self):
         """打开DICOM目录"""
@@ -358,15 +501,79 @@ class DICOMViewer(QMainWindow):
         )
 
         if dir_path:
-            self.status_bar.showMessage(f"正在解析目录: {dir_path}")
+            self.start_loading(dir_path=dir_path)
 
-            # 解析DICOM目录
-            if self.dicom_parser.parse_directory(dir_path):
-                self.on_dicom_loaded()
-                self.status_bar.showMessage(f"已加载 {self.dicom_parser.slices} 个切片")
-            else:
-                QMessageBox.critical(self, "错误", f"无法解析DICOM目录: {dir_path}")
-                self.status_bar.showMessage("解析失败")
+    def start_loading(self, file_path: str = None, dir_path: str = None):
+        """
+        开始加载DICOM数据
+        
+        参数:
+            file_path: 文件路径
+            dir_path: 目录路径
+        """
+        # 禁用UI
+        self.set_ui_enabled(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        
+        if file_path:
+            self.status_bar.showMessage(f"正在加载文件: {os.path.basename(file_path)}")
+        else:
+            self.status_bar.showMessage(f"正在加载目录: {os.path.basename(dir_path)}")
+
+        # 创建线程和工作者
+        self.loader_thread = QThread()
+        self.loader_worker = DICOMLoaderWorker(
+            self.dicom_parser, 
+            file_path=file_path, 
+            dir_path=dir_path
+        )
+        
+        # 移动工作者到线程
+        self.loader_worker.moveToThread(self.loader_thread)
+        
+        # 连接信号
+        self.loader_thread.started.connect(self.loader_worker.run)
+        self.loader_worker.progress.connect(self.on_load_progress)
+        self.loader_worker.finished.connect(self.on_load_finished)
+        self.loader_worker.finished.connect(self.loader_thread.quit)
+        self.loader_worker.finished.connect(self.loader_worker.deleteLater)
+        self.loader_thread.finished.connect(self.loader_thread.deleteLater)
+        
+        # 启动线程
+        self.loader_thread.start()
+
+    def on_load_progress(self, progress: int, message: str):
+        """
+        加载进度更新
+        
+        参数:
+            progress: 进度值 (0-100)
+            message: 进度消息
+        """
+        self.progress_bar.setValue(progress)
+        self.status_bar.showMessage(message)
+        print(f"加载进度: {progress}% - {message}")
+
+    def on_load_finished(self, success: bool, message: str):
+        """
+        加载完成
+        
+        参数:
+            success: 是否成功
+            message: 结果消息
+        """
+        self.progress_bar.setVisible(False)
+        
+        if success:
+            self.status_bar.showMessage(message)
+            self.on_dicom_loaded()
+        else:
+            self.status_bar.showMessage("加载失败")
+            QMessageBox.critical(self, "错误", message)
+        
+        # 重新启用UI
+        self.set_ui_enabled(True)
 
     def on_dicom_loaded(self):
         """DICOM数据加载完成后的处理"""
@@ -382,7 +589,7 @@ class DICOMViewer(QMainWindow):
         # 设置可视化器数据
         self.visualizer.set_dicom_data(self.dicom_parser)
 
-        # 初始化可视化
+        # 初始化可视化（在主线程中执行）
         self.init_visualization()
 
     def update_dicom_info(self):
@@ -422,25 +629,55 @@ class DICOMViewer(QMainWindow):
     def init_visualization(self):
         """初始化可视化"""
         if not VTK_AVAILABLE or self.vtk_widget is None:
+            print("VTK不可用，跳过可视化初始化")
             return
 
-        # 清除之前的渲染器
-        render_window = self.vtk_widget.GetRenderWindow()
-        render_window.GetRenderers().RemoveAllItems()
+        if self.dicom_parser.image_array is None:
+            print("没有DICOM数据，跳过可视化初始化")
+            return
 
-        # 根据当前模式初始化可视化
-        if self.current_visualization_mode == "volume":
-            self.visualizer.setup_volume_rendering(self.vtk_widget)
-        elif self.current_visualization_mode == "isosurface":
-            self.visualizer.setup_isosurface(
-                self.vtk_widget,
-                self.isovalue_slider.value()
-            )
-        elif self.current_visualization_mode == "multiplanar":
-            self.visualizer.setup_multiplanar(self.vtk_widget)
-
-        # 渲染
-        self.visualizer.render()
+        print(f"开始初始化可视化，模式: {self.current_visualization_mode}")
+        
+        try:
+            # 禁用UI
+            self.set_ui_enabled(False)
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setValue(0)
+            self.status_bar.showMessage("正在初始化可视化...")
+            
+            # 在主线程中执行可视化初始化
+            # 因为VTK与Qt的集成需要在主线程中进行
+            
+            if self.current_visualization_mode == "volume":
+                self.visualizer.setup_volume_rendering(self.vtk_widget)
+            elif self.current_visualization_mode == "isosurface":
+                self.visualizer.setup_isosurface(
+                    self.vtk_widget,
+                    self.isovalue_slider.value()
+                )
+            elif self.current_visualization_mode == "multiplanar":
+                self.visualizer.setup_multiplanar(self.vtk_widget)
+            
+            # 渲染
+            self.visualizer.render()
+            
+            # 完成
+            self.progress_bar.setValue(100)
+            self.status_bar.showMessage("可视化初始化完成")
+            print("可视化初始化完成")
+            
+        except Exception as e:
+            import traceback
+            error_msg = f"初始化可视化时出错: {str(e)}"
+            print(error_msg)
+            traceback.print_exc()
+            self.status_bar.showMessage("可视化初始化失败")
+            QMessageBox.critical(self, "错误", error_msg)
+            
+        finally:
+            # 重新启用UI
+            self.progress_bar.setVisible(False)
+            self.set_ui_enabled(True)
 
     def change_visualization_mode(self, index):
         """
@@ -508,6 +745,7 @@ class DICOMViewer(QMainWindow):
 - 可调节等值面阈值
 - 可调节窗宽窗位
 - 显示DICOM元数据信息
+- 多线程加载，避免UI阻塞
 
 使用说明:
 1. 点击"打开文件"或"打开目录"加载DICOM数据
@@ -516,6 +754,31 @@ class DICOMViewer(QMainWindow):
 4. 使用控制面板调整参数
 """
         )
+
+    def closeEvent(self, event):
+        """
+        窗口关闭事件处理
+        
+        参数:
+            event: 关闭事件
+        """
+        # 停止所有线程
+        if self.loader_thread is not None and self.loader_thread.isRunning():
+            self.loader_thread.quit()
+            self.loader_thread.wait()
+            
+        if self.vis_thread is not None and self.vis_thread.isRunning():
+            self.vis_thread.quit()
+            self.vis_thread.wait()
+        
+        # 关闭VTK窗口
+        if self.vtk_widget is not None:
+            try:
+                self.vtk_widget.close()
+            except Exception:
+                pass
+        
+        event.accept()
 
 
 def main():
